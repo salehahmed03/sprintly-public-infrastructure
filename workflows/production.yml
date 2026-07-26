@@ -1,0 +1,65 @@
+name: Deploy
+
+on:
+  push:
+    branches: [production]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./sprintly
+          file: ./sprintly/Dockerfile.frontend
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/frontend:${{ github.sha }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./sprintly
+          file: ./sprintly/Dockerfile.backend
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/backend:${{ github.sha }}
+
+  deploy:
+    runs-on: self-hosted
+    needs: build
+    steps:
+      - name: Sync local repo
+        run: |
+          cd ~/sprintly/sprintly
+          git fetch origin production
+          if [ -f k8s/secrets.yaml ]; then
+            cp k8s/secrets.yaml /tmp/sprintly-secrets.yaml.bak
+          fi
+          git reset --hard origin/production
+          if [ -f /tmp/sprintly-secrets.yaml.bak ]; then
+            cp /tmp/sprintly-secrets.yaml.bak k8s/secrets.yaml
+          fi
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p "$HOME/.kube"
+          sudo cp /etc/rancher/k3s/k3s.yaml "$HOME/.kube/config"
+          sudo chown "$(id -u)":"$(id -g)" "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Apply Kubernetes manifests
+        run: |
+          kubectl apply -f ~/sprintly/sprintly/k8s
+
+      # Deploy on the same server (k3s)
+      - name: Roll out
+        run: |
+          kubectl set image deployment/frontend frontend=${{ secrets.DOCKERHUB_USERNAME }}/frontend:${{ github.sha }}
+          kubectl set image deployment/backend backend=${{ secrets.DOCKERHUB_USERNAME }}/backend:${{ github.sha }}
+          kubectl rollout status deployment/frontend
+          kubectl rollout status deployment/backend
